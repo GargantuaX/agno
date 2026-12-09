@@ -193,10 +193,78 @@ def test_generate_video_never_polls_past_max_wait_time():
         result = tools.generate_video("A very slow render")
 
     assert result.content == "Video job job_123 did not finish within 10 seconds"
-    assert sleeps == [5, 1]
-    assert mock_get.call_count == 1
+    # The last sleep leaves one second for the final status request instead of sleeping through it.
+    assert sleeps == [5, 0]
+    assert mock_get.call_count == 2
     # The status request timeout is capped by the remaining budget.
-    assert mock_get.call_args.kwargs["timeout"] == 5
+    assert [c.kwargs["timeout"] for c in mock_get.call_args_list] == [5, 1]
+
+
+def test_generate_image_polls_once_when_poll_interval_equals_max_wait_time():
+    tools = YirTools(api_key="test-key", poll_interval=5, max_wait_time=5)
+    created = _response(_job("queued"), status_code=202, method="POST")
+    succeeded = _response(_job("succeeded", files=[IMAGE_FILE]))
+
+    clock = {"now": 100.0}
+
+    def fake_sleep(seconds):
+        clock["now"] += seconds
+
+    with (
+        patch("agno.tools.yir.httpx.post", return_value=created),
+        patch("agno.tools.yir.httpx.get", return_value=succeeded) as mock_get,
+        patch("agno.tools.yir.time.monotonic", side_effect=lambda: clock["now"]),
+        patch("agno.tools.yir.time.sleep", side_effect=fake_sleep),
+    ):
+        result = tools.generate_image("A red fox")
+
+    assert result.images is not None
+    assert mock_get.call_count == 1
+
+
+def test_generate_image_resubmits_with_same_idempotency_key_after_transport_error():
+    tools = YirTools(api_key="test-key", poll_interval=0)
+    created = _response(_job("succeeded", files=[IMAGE_FILE]), status_code=202, method="POST")
+
+    with patch("agno.tools.yir.httpx.post", side_effect=[httpx.ReadTimeout("lost"), created]) as mock_post:
+        result = tools.generate_image("A red fox")
+
+    assert result.images is not None
+    keys = [c.kwargs["headers"]["Idempotency-Key"] for c in mock_post.call_args_list]
+    assert len(keys) == 2
+    assert keys[0] == keys[1]
+
+
+def test_generate_image_retries_poll_transport_errors():
+    tools = YirTools(api_key="test-key", poll_interval=0, max_wait_time=10)
+    created = _response(_job("queued"), status_code=202, method="POST")
+    succeeded = _response(_job("succeeded", files=[IMAGE_FILE]))
+
+    with (
+        patch("agno.tools.yir.httpx.post", return_value=created),
+        patch("agno.tools.yir.httpx.get", side_effect=[httpx.ConnectError("reset"), succeeded]),
+        patch("agno.tools.yir.time.sleep"),
+    ):
+        result = tools.generate_image("A red fox")
+
+    assert result.images is not None
+
+
+def test_api_key_is_stripped_and_masked_in_errors():
+    tools = YirTools(api_key=" secret-key\n")
+
+    assert tools.api_key == "secret-key"
+    with patch("agno.tools.yir.httpx.post", side_effect=ValueError("bad header Bearer secret-key")):
+        result = tools.generate_image("A red fox")
+
+    assert "secret-key" not in result.content
+    assert "***" in result.content
+
+
+def test_empty_max_cost_is_sent_not_dropped():
+    tools = YirTools(api_key="test-key", max_cost="")
+
+    assert tools._build_request("image", "A red fox", None)["max_cost"] == ""
 
 
 async def test_agenerate_image_polls_until_succeeded():

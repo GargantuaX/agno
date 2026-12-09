@@ -70,7 +70,8 @@ class YirTools(Toolkit):
             max_wait_time: Maximum seconds to wait for a job to finish.
             timeout: Timeout in seconds for each HTTP request.
         """
-        self.api_key = api_key or getenv("YIR_API_KEY")
+        # Surrounding whitespace in a copied key would make the Authorization header invalid.
+        self.api_key = (api_key or getenv("YIR_API_KEY") or "").strip() or None
         self.base_url = base_url.rstrip("/")
         self.image_model = image_model
         self.video_model = video_model
@@ -117,7 +118,7 @@ class YirTools(Toolkit):
             "input": {"type": "text", "prompt": prompt},
             "parameters": parameters,
         }
-        if self.max_cost:
+        if self.max_cost is not None:
             body["max_cost"] = self.max_cost
         return body
 
@@ -131,6 +132,37 @@ class YirTools(Toolkit):
         code = error.get("code")
         message = error.get("message") or f"HTTP {response.status_code}"
         return f"{code}: {message}" if code else message
+
+    def _safe_error(self, error: Exception) -> str:
+        # Some transport errors echo request headers, so the key is masked before the text reaches logs or the model.
+        message = str(error) or type(error).__name__
+        if self.api_key:
+            message = message.replace(self.api_key, "***")
+        return message
+
+    def _sleep_seconds(self, remaining: float) -> float:
+        # Leave enough of the budget for the status request that follows the sleep.
+        return max(0.0, min(self.poll_interval, remaining - MIN_POLL_REQUEST_SECONDS))
+
+    def _submit(self, url: str, headers: Dict[str, str], body: Dict[str, Any]) -> httpx.Response:
+        try:
+            return httpx.post(url, headers=headers, json=body, timeout=self.request_timeout)
+        except httpx.TransportError as e:
+            # The job may exist even though the response was lost. Resending with the same Idempotency-Key
+            # returns that job instead of creating a second one.
+            log_debug(f"Yir submission failed ({self._safe_error(e)}), retrying with the same idempotency key")
+            return httpx.post(url, headers=headers, json=body, timeout=self.request_timeout)
+
+    async def _asubmit(
+        self, client: httpx.AsyncClient, url: str, headers: Dict[str, str], body: Dict[str, Any]
+    ) -> httpx.Response:
+        try:
+            return await client.post(url, headers=headers, json=body)
+        except httpx.TransportError as e:
+            # The job may exist even though the response was lost. Resending with the same Idempotency-Key
+            # returns that job instead of creating a second one.
+            log_debug(f"Yir submission failed ({self._safe_error(e)}), retrying with the same idempotency key")
+            return await client.post(url, headers=headers, json=body)
 
     @staticmethod
     def _job_error_message(job: Dict[str, Any]) -> str:
@@ -187,12 +219,7 @@ class YirTools(Toolkit):
         headers = {**self._headers, "Idempotency-Key": str(uuid4())}
 
         try:
-            response = httpx.post(
-                f"{self.base_url}{GENERATION_PATHS[kind]}",
-                headers=headers,
-                json=body,
-                timeout=self.request_timeout,
-            )
+            response = self._submit(f"{self.base_url}{GENERATION_PATHS[kind]}", headers, body)
             if response.is_error:
                 return ToolResult(content=f"Failed to generate {kind}: {self._error_message(response)}")
             job = response.json()
@@ -210,16 +237,20 @@ class YirTools(Toolkit):
                 if remaining < MIN_POLL_REQUEST_SECONDS:
                     break
                 log_debug(f"Yir job {job_id} is {status}")
-                time.sleep(min(self.poll_interval, remaining))
+                time.sleep(self._sleep_seconds(remaining))
 
                 remaining = deadline - time.monotonic()
                 if remaining < MIN_POLL_REQUEST_SECONDS:
                     break
-                poll = httpx.get(
-                    self._job_url(job_id),
-                    headers=self._headers,
-                    timeout=min(self.request_timeout, remaining),
-                )
+                try:
+                    poll = httpx.get(
+                        self._job_url(job_id),
+                        headers=self._headers,
+                        timeout=min(self.request_timeout, remaining),
+                    )
+                except httpx.TransportError as e:
+                    log_debug(f"Yir job {job_id} status check failed ({self._safe_error(e)}), retrying")
+                    continue
                 if poll.status_code in RETRYABLE_POLL_STATUS_CODES:
                     log_debug(f"Yir job {job_id} status check returned {poll.status_code}, retrying")
                     continue
@@ -231,8 +262,9 @@ class YirTools(Toolkit):
                 content=f"{kind.capitalize()} job {job_id} did not finish within {self.max_wait_time} seconds"
             )
         except Exception as e:
-            log_error(f"Yir {kind} generation failed: {e}")
-            return ToolResult(content=f"Error generating {kind}: {e}")
+            message = self._safe_error(e)
+            log_error(f"Yir {kind} generation failed: {message}")
+            return ToolResult(content=f"Error generating {kind}: {message}")
 
     async def _agenerate(self, kind: str, prompt: str, model: Optional[str]) -> ToolResult:
         if not self.api_key:
@@ -246,7 +278,7 @@ class YirTools(Toolkit):
 
         try:
             async with httpx.AsyncClient(timeout=self.request_timeout) as client:
-                response = await client.post(f"{self.base_url}{GENERATION_PATHS[kind]}", headers=headers, json=body)
+                response = await self._asubmit(client, f"{self.base_url}{GENERATION_PATHS[kind]}", headers, body)
                 if response.is_error:
                     return ToolResult(content=f"Failed to generate {kind}: {self._error_message(response)}")
                 job = response.json()
@@ -264,16 +296,20 @@ class YirTools(Toolkit):
                     if remaining < MIN_POLL_REQUEST_SECONDS:
                         break
                     log_debug(f"Yir job {job_id} is {status}")
-                    await asyncio.sleep(min(self.poll_interval, remaining))
+                    await asyncio.sleep(self._sleep_seconds(remaining))
 
                     remaining = deadline - time.monotonic()
                     if remaining < MIN_POLL_REQUEST_SECONDS:
                         break
-                    poll = await client.get(
-                        self._job_url(job_id),
-                        headers=self._headers,
-                        timeout=min(self.request_timeout, remaining),
-                    )
+                    try:
+                        poll = await client.get(
+                            self._job_url(job_id),
+                            headers=self._headers,
+                            timeout=min(self.request_timeout, remaining),
+                        )
+                    except httpx.TransportError as e:
+                        log_debug(f"Yir job {job_id} status check failed ({self._safe_error(e)}), retrying")
+                        continue
                     if poll.status_code in RETRYABLE_POLL_STATUS_CODES:
                         log_debug(f"Yir job {job_id} status check returned {poll.status_code}, retrying")
                         continue
@@ -285,8 +321,9 @@ class YirTools(Toolkit):
                 content=f"{kind.capitalize()} job {job_id} did not finish within {self.max_wait_time} seconds"
             )
         except Exception as e:
-            log_error(f"Yir {kind} generation failed: {e}")
-            return ToolResult(content=f"Error generating {kind}: {e}")
+            message = self._safe_error(e)
+            log_error(f"Yir {kind} generation failed: {message}")
+            return ToolResult(content=f"Error generating {kind}: {message}")
 
     def generate_image(self, prompt: str, model: Optional[str] = None) -> ToolResult:
         """Generate an image from a text prompt with Yir.
