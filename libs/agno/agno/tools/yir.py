@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 
+from agno import __version__ as _AGNO_VERSION
 from agno.media import Image, Video
 from agno.tools import Toolkit
 from agno.tools.function import ToolResult
@@ -101,6 +102,7 @@ class YirTools(Toolkit):
         return {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
+            "User-Agent": f"agno/{_AGNO_VERSION}",
         }
 
     def _job_url(self, job_id: str) -> str:

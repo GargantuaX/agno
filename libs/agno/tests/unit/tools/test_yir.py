@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
+from agno import __version__ as AGNO_VERSION
 from agno.tools.yir import YirTools
 
 JOB_URL = "https://gateway.yir.ai/v1/jobs/job_123"
@@ -77,6 +78,7 @@ def test_generate_image_polls_until_succeeded():
     }
     assert post_kwargs["headers"]["Authorization"] == "Bearer test-key"
     assert post_kwargs["headers"]["Idempotency-Key"]
+    assert post_kwargs["headers"]["User-Agent"] == f"agno/{AGNO_VERSION}"
     assert mock_get.call_count == 2
     assert mock_get.call_args.args[0] == JOB_URL
     assert mock_sleep.call_count == 2
